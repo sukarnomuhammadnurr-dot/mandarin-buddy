@@ -212,12 +212,37 @@ function MandarinTutor() {
     setKeyDraft("");
   }
 
+  function pickNaturalVoice(langPrefix: "id" | "zh") {
+    const voices = window.speechSynthesis?.getVoices?.() ?? [];
+    const matching = voices.filter((voice) =>
+      voice.lang.toLowerCase().startsWith(langPrefix),
+    );
+    if (matching.length === 0) return null;
+
+    const preferredKeywords =
+      langPrefix === "id"
+        ? ["gadis", "ardi", "natural", "online", "google", "enhanced", "premium"]
+        : ["xiaoxiao", "xiaoyi", "yunxi", "natural", "online", "google", "ting-ting", "enhanced", "premium"];
+
+    for (const keyword of preferredKeywords) {
+      const found = matching.find((voice) =>
+        voice.name.toLowerCase().includes(keyword),
+      );
+      if (found) return found;
+    }
+
+    return matching.find((voice) => !voice.localService) ?? matching[0];
+  }
+
   function speakMandarin(text: string, rateOverride?: number) {
     if (!("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "zh-CN";
-    utterance.rate = rateOverride ?? (level === "pemula" ? 0.82 : 0.95);
+    const zhVoice = pickNaturalVoice("zh");
+    if (zhVoice) utterance.voice = zhVoice;
+    utterance.rate = rateOverride ?? (level === "pemula" ? 0.86 : 0.96);
+    utterance.pitch = 1.02;
     utterance.onstart = () => setRobotMood("speaking");
     utterance.onend = () => setRobotMood("idle");
     utterance.onerror = () => setRobotMood("idle");
@@ -230,11 +255,17 @@ function MandarinTutor() {
 
     const idUtterance = new SpeechSynthesisUtterance(coachingText);
     idUtterance.lang = "id-ID";
-    idUtterance.rate = 1.0;
+    const idVoice = pickNaturalVoice("id");
+    if (idVoice) idUtterance.voice = idVoice;
+    idUtterance.rate = 0.98;
+    idUtterance.pitch = 1.02;
 
     const zhUtterance = new SpeechSynthesisUtterance(hanziText);
     zhUtterance.lang = "zh-CN";
-    zhUtterance.rate = level === "pemula" ? 0.82 : 0.95;
+    const zhVoice = pickNaturalVoice("zh");
+    if (zhVoice) zhUtterance.voice = zhVoice;
+    zhUtterance.rate = level === "pemula" ? 0.86 : 0.96;
+    zhUtterance.pitch = 1.02;
 
     idUtterance.onstart = () => setRobotMood("speaking");
     zhUtterance.onstart = () => setRobotMood("speaking");
@@ -373,16 +404,17 @@ function MandarinTutor() {
       return;
     }
 
+    window.speechSynthesis?.cancel();
     setSpeechError("");
     let finalTranscript = "";
     const recognition = new Recognition();
     recognition.lang = inputLanguage;
-    recognition.interimResults = true;
+    recognition.interimResults = false;
     recognition.maxAlternatives = 1;
     recognition.onresult = (event) => {
       const spokenText = Array.from(event.results)
         .map((result) => result[0]?.transcript ?? "")
-        .join("")
+        .join(" ")
         .trim();
       finalTranscript = spokenText;
       setDraft(spokenText);
@@ -710,4 +742,3 @@ function MandarinTutor() {
     </div>
   );
 }
-
