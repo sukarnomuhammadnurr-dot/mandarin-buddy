@@ -75,7 +75,8 @@ const starterMessages: ChatMessage[] = [
     hanzi: "你好！很高兴见到你。",
     pinyin: "Nǐ hǎo! Hěn gāoxìng jiàndào nǐ.",
     meaning: "Halo! Senang bertemu denganmu.",
-    coaching: "Kita bisa mulai santai. Tulis kalimat, tanyakan arti, atau tekan mikrofon untuk bicara.",
+    coaching:
+      "Kita bisa mulai santai. Tekan mikrofon dan bicara pakai Bahasa Indonesia, nanti aku jelaskan lalu ajarkan cara mengucapkannya dalam Mandarin.",
   },
 ];
 
@@ -211,16 +212,43 @@ function MandarinTutor() {
     setKeyDraft("");
   }
 
-  function speakMandarin(text: string) {
+  function speakMandarin(text: string, rateOverride?: number) {
     if (!("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "zh-CN";
-    utterance.rate = level === "pemula" ? 0.82 : 0.95;
+    utterance.rate = rateOverride ?? (level === "pemula" ? 0.82 : 0.95);
     utterance.onstart = () => setRobotMood("speaking");
     utterance.onend = () => setRobotMood("idle");
     utterance.onerror = () => setRobotMood("idle");
     window.speechSynthesis.speak(utterance);
+  }
+
+  function speakBilingualTurn(coachingText: string, hanziText: string) {
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+
+    const idUtterance = new SpeechSynthesisUtterance(coachingText);
+    idUtterance.lang = "id-ID";
+    idUtterance.rate = 1.0;
+
+    const zhUtterance = new SpeechSynthesisUtterance(hanziText);
+    zhUtterance.lang = "zh-CN";
+    zhUtterance.rate = level === "pemula" ? 0.82 : 0.95;
+
+    idUtterance.onstart = () => setRobotMood("speaking");
+    zhUtterance.onstart = () => setRobotMood("speaking");
+    zhUtterance.onend = () => setRobotMood("idle");
+    zhUtterance.onerror = () => setRobotMood("idle");
+
+    idUtterance.onend = () => {
+      window.speechSynthesis.speak(zhUtterance);
+    };
+    idUtterance.onerror = () => {
+      window.speechSynthesis.speak(zhUtterance);
+    };
+
+    window.speechSynthesis.speak(idUtterance);
   }
 
   async function sendMessage(messageText: string) {
@@ -301,7 +329,7 @@ function MandarinTutor() {
       };
       setMessages((current) => [...current, teacherMessage]);
       setErrorMessage("");
-      speakMandarin(reply.hanzi);
+      speakBilingualTurn(reply.coaching, reply.hanzi);
     } catch (error) {
       setErrorMessage(
         error instanceof Error
@@ -334,6 +362,7 @@ function MandarinTutor() {
     }
 
     setSpeechError("");
+    let finalTranscript = "";
     const recognition = new Recognition();
     recognition.lang = inputLanguage;
     recognition.interimResults = true;
@@ -341,8 +370,10 @@ function MandarinTutor() {
     recognition.onresult = (event) => {
       const spokenText = Array.from(event.results)
         .map((result) => result[0]?.transcript ?? "")
-        .join("");
-      setDraft(spokenText.trim());
+        .join("")
+        .trim();
+      finalTranscript = spokenText;
+      setDraft(spokenText);
     };
     recognition.onerror = () => {
       setMicState("idle");
@@ -352,6 +383,9 @@ function MandarinTutor() {
     recognition.onend = () => {
       setMicState("idle");
       setRobotMood("idle");
+      if (finalTranscript) {
+        void sendMessage(finalTranscript);
+      }
     };
     recognitionRef.current = recognition;
 
@@ -469,14 +503,24 @@ function MandarinTutor() {
                         {message.coaching && <p className="coaching-line">{message.coaching}</p>}
                       </div>
                       {message.hanzi && (
-                        <button
-                          className="replay-button"
-                          type="button"
-                          onClick={() => speakMandarin(message.hanzi ?? "")}
-                          aria-label="Putar ulang balasan Mandarin"
-                        >
-                          <Volume2 size={15} aria-hidden="true" /> Putar suara
-                        </button>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            className="replay-button"
+                            type="button"
+                            onClick={() => speakBilingualTurn(message.coaching ?? message.text, message.hanzi ?? "")}
+                            aria-label="Putar penjelasan dan Mandarin"
+                          >
+                            <Volume2 size={15} aria-hidden="true" /> Putar guru
+                          </button>
+                          <button
+                            className="replay-button"
+                            type="button"
+                            onClick={() => speakMandarin(message.hanzi ?? "", 0.7)}
+                            aria-label="Putar Mandarin perlahan"
+                          >
+                            <Volume2 size={15} aria-hidden="true" /> Mandarin 0.7x
+                          </button>
+                        </div>
                       )}
                     </>
                   ) : (
@@ -548,7 +592,7 @@ function MandarinTutor() {
               <div className="phrase-pinyin">nǐ hǎo</div>
               <div className="phrase-meaning">Halo / apa kabar</div>
               <div className="phrase-tip">Sapaan paling umum untuk memulai percakapan. Coba ucapkan dengan suara!</div>
-              <button className="phrase-audio" type="button" onClick={() => speakMandarin("你好") }>
+              <button className="phrase-audio" type="button" onClick={() => speakMandarin("你好")}>
                 <Volume2 size={16} aria-hidden="true" /> Dengarkan
               </button>
             </section>
