@@ -419,10 +419,17 @@ function MandarinTutor() {
       finalTranscript = spokenText;
       setDraft(spokenText);
     };
-    recognition.onerror = () => {
+    recognition.onerror = (event) => {
       setMicState("idle");
       setRobotMood("idle");
-      setSpeechError("Mikrofon belum bisa digunakan. Periksa izin mikrofon browser kamu.");
+      const code = (event as Event & { error?: string }).error ?? "unknown";
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        setSpeechError("Akses suara diblokir sistem HP. Buka langsung di Chrome/Safari (bukan browser dalam aplikasi), atau pakai ikon mic di keyboard HP.");
+      } else if (code === "no-speech") {
+        setSpeechError("Suara belum terdengar. Dekatkan mic lalu coba bicara lagi.");
+      } else {
+        setSpeechError(`Mikrofon HP gagal (${code}). Pastikan aplikasi Google aktif atau gunakan ikon mic di keyboard HP.`);
+      }
     };
     recognition.onend = () => {
       setMicState("idle");
