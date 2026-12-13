@@ -320,7 +320,27 @@ function MandarinTutor() {
       let responseText = "";
 
       if (apiKey.startsWith("gsk_")) {
-        const groqModels = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+        let groqModels = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b"];
+        try {
+          const listRes = await fetch("https://api.groq.com/openai/v1/models", {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          if (listRes.ok) {
+            const listData = (await listRes.json()) as { data?: Array<{ id: string }> };
+            const discovered = (listData.data ?? [])
+              .map((m) => m.id)
+              .filter(
+                (id) =>
+                  !/whisper|tts|guard|embed|rerank|orpheus|playai/i.test(id),
+              );
+            if (discovered.length > 0) {
+              groqModels = [...new Set([...discovered, ...groqModels])];
+            }
+          }
+        } catch {
+          // keep default groqModels
+        }
+
         let groqRes: Response | null = null;
         let groqError = "";
 
@@ -354,7 +374,7 @@ function MandarinTutor() {
           if (groqRes.ok) break;
           const errBody = (await groqRes.json().catch(() => null)) as { error?: { message?: string } } | null;
           groqError = errBody?.error?.message ?? `HTTP ${groqRes.status}`;
-          if (groqRes.status !== 404 && groqRes.status !== 429) break;
+          if (groqRes.status !== 404 && groqRes.status !== 400 && groqRes.status !== 429) break;
         }
 
         if (!groqRes || !groqRes.ok) {
