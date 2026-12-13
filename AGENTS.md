@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project decisions
+- Keep Gemini calls in the browser and the learner's API key in that browser's localStorage, because each learner supplies their own key in this app.
+- Keep the Mandarin tutoring prompt in `src/lib/tutor-prompt.ts` and cover its language and level rules with unit tests, so response behavior stays reviewable.

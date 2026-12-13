@@ -1,23 +1,656 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  BookOpen,
+  Check,
+  CircleHelp,
+  KeyRound,
+  LoaderCircle,
+  Mic,
+  MicOff,
+  Send,
+  Settings2,
+  Sparkles,
+  Volume2,
+  X,
+} from "lucide-react";
 
-// The home route ships no og:image, so serve-time hosting can inject the
-// project's social preview (explicit og:image or latest screenshot).
+import { RobotMascot, type RobotMood } from "@/components/robot-mascot";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { buildTutorSystemInstruction, type LearningLevel } from "@/lib/tutor-prompt";
+
+type ChatMessage = {
+  id: string;
+  role: "teacher" | "student";
+  text: string;
+  hanzi?: string;
+  pinyin?: string;
+  meaning?: string;
+  coaching?: string;
+};
+
+type TutorReply = {
+  hanzi: string;
+  pinyin: string;
+  meaning: string;
+  coaching: string;
+};
+
+type InputLanguage = "id-ID" | "zh-CN";
+type MicState = "idle" | "listening";
+
+type SpeechResultEventLike = {
+  results: ArrayLike<ArrayLike<{ transcript: string }>>;
+};
+
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechResultEventLike) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+type SpeechRecognitionWindow = Window & {
+  SpeechRecognition?: new () => SpeechRecognitionLike;
+  webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+};
+
+const STORAGE_KEY = "ruang-mandarin-settings-v1";
+
+const starterMessages: ChatMessage[] = [
+  {
+    id: "welcome",
+    role: "teacher",
+    text: "Halo! Aku siap menemanimu belajar Mandarin.",
+    hanzi: "你好！很高兴见到你。",
+    pinyin: "Nǐ hǎo! Hěn gāoxìng jiàndào nǐ.",
+    meaning: "Halo! Senang bertemu denganmu.",
+    coaching: "Kita bisa mulai santai. Tulis kalimat, tanyakan arti, atau tekan mikrofon untuk bicara.",
+  },
+];
+
+const quickPrompts = [
+  "Ajari aku cara memperkenalkan diri",
+  "你好，我叫安娜。",
+  "Bagaimana cara memesan teh?",
+];
+
+function parseTutorReply(rawText: string): TutorReply {
+  const cleanText = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const parsed: unknown = JSON.parse(cleanText);
+
+  if (typeof parsed !== "object" || parsed === null) {
+    throw new Error("Balasan belum bisa dibaca. Coba kirim pesan sekali lagi.");
+  }
+
+  const fields = parsed as Record<string, unknown>;
+  const hanzi = fields["hanzi"];
+  const pinyin = fields["pinyin"];
+  const meaning = fields["meaning"];
+  const coaching = fields["coaching"];
+
+  if (
+    typeof hanzi !== "string" ||
+    typeof pinyin !== "string" ||
+    typeof meaning !== "string" ||
+    typeof coaching !== "string"
+  ) {
+    throw new Error("Format balasan belum lengkap. Coba kirim pesan sekali lagi.");
+  }
+
+  return { hanzi, pinyin, meaning, coaching };
+}
+
+function getProviderError(status: number) {
+  if (status === 400 || status === 401 || status === 403) {
+    return "Kunci Gemini tidak dikenali. Periksa kembali kunci di Pengaturan.";
+  }
+  if (status === 429) {
+    return "Gemini sedang menerima banyak permintaan. Coba lagi sebentar lagi.";
+  }
+  return "Aku belum berhasil terhubung ke Gemini. Coba lagi sebentar lagi.";
+}
+
 export const Route = createFileRoute("/")({
-  component: Index,
+  head: () => ({
+    meta: [
+      { title: "Ruang Mandarin — Teman Latihan Bahasa Mandarin" },
+      {
+        name: "description",
+        content: "Berlatih percakapan Mandarin dengan guru AI, suara, pinyin, dan arti Bahasa Indonesia.",
+      },
+      { property: "og:title", content: "Ruang Mandarin — Teman Latihan Bahasa Mandarin" },
+      {
+        property: "og:description",
+        content: "Berlatih percakapan Mandarin dengan guru AI, suara, pinyin, dan arti Bahasa Indonesia.",
+      },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+  }),
+  component: MandarinTutor,
 });
 
-// IMPORTANT: Replace this placeholder. See ./README.md for routing conventions.
-function Index() {
+function MandarinTutor() {
+  const [messages, setMessages] = useState(starterMessages);
+  const [draft, setDraft] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [keyDraft, setKeyDraft] = useState("");
+  const [level, setLevel] = useState<LearningLevel>("pemula");
+  const [inputLanguage, setInputLanguage] = useState<InputLanguage>("id-ID");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [micState, setMicState] = useState<MicState>("idle");
+  const [robotMood, setRobotMood] = useState<RobotMood>("idle");
+  const [errorMessage, setErrorMessage] = useState("");
+  const [speechError, setSpeechError] = useState("");
+  const [keyReminder, setKeyReminder] = useState(false);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const settings: unknown = JSON.parse(saved);
+        if (typeof settings === "object" && settings !== null) {
+          const values = settings as Record<string, unknown>;
+          const savedKey = values["apiKey"];
+          const savedLevel = values["level"];
+          if (typeof savedKey === "string") setApiKey(savedKey);
+          if (savedLevel === "pemula" || savedLevel === "menengah") setLevel(savedLevel);
+        }
+      }
+    } catch {
+      window.localStorage.removeItem(STORAGE_KEY);
+    }
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    const transcript = transcriptRef.current;
+    if (transcript) transcript.scrollTop = transcript.scrollHeight;
+  }, [messages, loading]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
+
+  function saveSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const nextSettings = { apiKey: keyDraft.trim(), level };
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextSettings));
+      setApiKey(nextSettings.apiKey);
+      setKeyReminder(false);
+      setErrorMessage("");
+      setSettingsOpen(false);
+    } catch {
+      setErrorMessage("Pengaturan tidak bisa disimpan di browser ini. Periksa ruang penyimpanan browser.");
+    }
+  }
+
+  function clearApiKey() {
+    const nextSettings = { apiKey: "", level };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextSettings));
+    setApiKey("");
+    setKeyDraft("");
+  }
+
+  function speakMandarin(text: string) {
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "zh-CN";
+    utterance.rate = level === "pemula" ? 0.82 : 0.95;
+    utterance.onstart = () => setRobotMood("speaking");
+    utterance.onend = () => setRobotMood("idle");
+    utterance.onerror = () => setRobotMood("idle");
+    window.speechSynthesis.speak(utterance);
+  }
+
+  async function sendMessage(messageText: string) {
+    const trimmed = messageText.trim();
+    if (!trimmed || loading) return;
+    if (!apiKey) {
+      setKeyReminder(true);
+      setKeyDraft(apiKey);
+      setSettingsOpen(true);
+      return;
+    }
+
+    const studentMessage: ChatMessage = {
+      id: `student-${Date.now()}`,
+      role: "student",
+      text: trimmed,
+    };
+    setMessages((current) => [...current, studentMessage]);
+    setDraft("");
+    setErrorMessage("");
+    setKeyReminder(false);
+    setLoading(true);
+    setRobotMood("idle");
+
+    const contents = [...messages, studentMessage].slice(-12).map((message) => ({
+      role: message.role === "teacher" ? "model" : "user",
+      parts: [
+        {
+          text:
+            message.role === "teacher"
+              ? `Hanzi: ${message.hanzi ?? ""}\nPinyin: ${message.pinyin ?? ""}\nArti: ${message.meaning ?? ""}\nPenjelasan: ${message.coaching ?? message.text}`
+              : message.text,
+        },
+      ],
+    }));
+
+    try {
+      const response = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            system_instruction: {
+              parts: [
+                {
+                  text: buildTutorSystemInstruction(level, inputLanguage),
+                },
+              ],
+            },
+            contents,
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.7,
+            },
+          }),
+        },
+      );
+
+      if (!response.ok) throw new Error(getProviderError(response.status));
+      const payload = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const responseText = payload.candidates?.[0]?.content?.parts
+        ?.map((part) => part.text ?? "")
+        .join("\n");
+      if (!responseText) throw new Error("Aku belum menerima balasan. Coba kirim pesan sekali lagi.");
+
+      const reply = parseTutorReply(responseText);
+      const teacherMessage: ChatMessage = {
+        id: `teacher-${Date.now()}`,
+        role: "teacher",
+        text: reply.coaching,
+        ...reply,
+      };
+      setMessages((current) => [...current, teacherMessage]);
+      setErrorMessage("");
+      speakMandarin(reply.hanzi);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Aku belum berhasil terhubung. Periksa koneksi internet lalu coba lagi.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function submitMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void sendMessage(draft);
+  }
+
+  function toggleMicrophone() {
+    if (micState === "listening") {
+      recognitionRef.current?.stop();
+      setMicState("idle");
+      setRobotMood("idle");
+      return;
+    }
+
+    const speechWindow = window as SpeechRecognitionWindow;
+    const Recognition = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      setSpeechError("Browser ini belum mendukung input suara. Kamu tetap bisa mengetik pesan.");
+      return;
+    }
+
+    setSpeechError("");
+    const recognition = new Recognition();
+    recognition.lang = inputLanguage;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      const spokenText = Array.from(event.results)
+        .map((result) => result[0]?.transcript ?? "")
+        .join("");
+      setDraft(spokenText.trim());
+    };
+    recognition.onerror = () => {
+      setMicState("idle");
+      setRobotMood("idle");
+      setSpeechError("Mikrofon belum bisa digunakan. Periksa izin mikrofon browser kamu.");
+    };
+    recognition.onend = () => {
+      setMicState("idle");
+      setRobotMood("idle");
+    };
+    recognitionRef.current = recognition;
+
+    try {
+      recognition.start();
+      setMicState("listening");
+      setRobotMood("listening");
+    } catch {
+      setMicState("idle");
+      setRobotMood("idle");
+      setSpeechError("Mikrofon belum bisa dimulai. Coba tekan tombolnya lagi.");
+    }
+  }
+
   return (
-    <div
-      className="flex min-h-screen items-center justify-center"
-      style={{ backgroundColor: "#fcfbf8" }}
-    >
-      <img
-        data-lovable-blank-page-placeholder="REMOVE_THIS"
-        src="https://cdn.gpteng.co/blank-app-v1.svg"
-        alt="Your app will live here!"
-      />
+    <div className="app-shell">
+      <header className="app-header">
+        <a className="brand-lockup" href="/" aria-label="Ruang Mandarin, beranda">
+          <span className="brand-mark" aria-hidden="true">中</span>
+          <span className="brand-name">ruang<span>mandarin</span></span>
+        </a>
+
+        <div className="header-actions">
+          <label className="level-control">
+            <span>Level</span>
+            <select
+              aria-label="Level belajar"
+              value={level}
+              onChange={(event) => setLevel(event.target.value as LearningLevel)}
+            >
+              <option value="pemula">Pemula</option>
+              <option value="menengah">Menengah</option>
+            </select>
+          </label>
+          <button
+            className="settings-button"
+            type="button"
+            onClick={() => {
+              setKeyDraft(apiKey);
+              setSettingsOpen(true);
+            }}
+          >
+            <Settings2 size={17} aria-hidden="true" />
+            <span>Pengaturan</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="app-main">
+        <section className="welcome-row" aria-labelledby="page-title">
+          <div>
+            <p className="eyebrow"><Sparkles size={14} aria-hidden="true" /> LATIHAN KECIL, KEMAJUAN BESAR</p>
+            <h1 id="page-title">Sedikit demi sedikit,<br className="desktop-break" /> makin lancar Mandarin.</h1>
+            <p className="welcome-description">Teman latihan yang sabar, selalu siap membantu kapan saja.</p>
+          </div>
+          <div className="welcome-note">
+            <span className="note-icon"><BookOpen size={18} aria-hidden="true" /></span>
+            <span><strong>Belajar dengan nyaman</strong><small>Ikuti ritmemu sendiri</small></span>
+          </div>
+        </section>
+
+        <div className="workspace-grid">
+          <section className="conversation-card" aria-label="Percakapan dengan guru Mandarin">
+            <div className="teacher-stage">
+              <div className="robot-wrap">
+                <RobotMascot mood={robotMood} />
+              </div>
+              <div className="teacher-status">
+                <div className="teacher-status-copy">
+                  <span className="teacher-name">Guru Mandarin</span>
+                  <span className="online-label"><span className="online-dot" /> Siap menemanimu</span>
+                </div>
+              </div>
+              <button
+                className={`mic-button${micState === "listening" ? " is-listening" : ""}`}
+                type="button"
+                onClick={toggleMicrophone}
+                aria-label={micState === "listening" ? "Berhenti merekam" : "Mulai bicara"}
+                aria-pressed={micState === "listening"}
+                disabled={loading}
+              >
+                {micState === "listening" ? <MicOff size={23} /> : <Mic size={23} />}
+              </button>
+              <div className="mic-caption" aria-live="polite">
+                {micState === "listening" ? "Aku mendengarkan…" : "Tekan untuk bicara"}
+              </div>
+              <label className="language-control">
+                <span>Bahasa input</span>
+                <select
+                  aria-label="Bahasa input suara"
+                  value={inputLanguage}
+                  onChange={(event) => setInputLanguage(event.target.value as InputLanguage)}
+                  disabled={micState === "listening"}
+                >
+                  <option value="id-ID">Indonesia</option>
+                  <option value="zh-CN">Mandarin</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="transcript" ref={transcriptRef} aria-live="polite" aria-label="Riwayat percakapan">
+              {messages.map((message) => (
+                <article
+                  className={`chat-message ${message.role === "student" ? "student-message" : "teacher-message"}`}
+                  key={message.id}
+                >
+                  {message.role === "teacher" ? (
+                    <>
+                      <div className="message-label">Guru Mandarin</div>
+                      <p className="message-intro">{message.text}</p>
+                      <div className="mandarin-answer">
+                        <div className="hanzi-line">{message.hanzi}</div>
+                        <div className="pinyin-line">{message.pinyin}</div>
+                        <div className="translation-line"><span>Artinya</span>{message.meaning}</div>
+                        {message.coaching && <p className="coaching-line">{message.coaching}</p>}
+                      </div>
+                      {message.hanzi && (
+                        <button
+                          className="replay-button"
+                          type="button"
+                          onClick={() => speakMandarin(message.hanzi ?? "")}
+                          aria-label="Putar ulang balasan Mandarin"
+                        >
+                          <Volume2 size={15} aria-hidden="true" /> Putar suara
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="message-label">Kamu</div>
+                      <p className="student-text">{message.text}</p>
+                    </>
+                  )}
+                </article>
+              ))}
+              {loading && (
+                <div className="thinking-state" role="status">
+                  <span className="thinking-dots"><i /><i /><i /></span>
+                  <span>Guru sedang menyiapkan jawaban…</span>
+                </div>
+              )}
+              {errorMessage && (
+                <div className="inline-error" role="alert">
+                  <CircleHelp size={17} aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+            </div>
+
+            {keyReminder && !apiKey && (
+              <div className="key-reminder" role="status">
+                <KeyRound size={17} aria-hidden="true" />
+                <span>Simpan API key Gemini di Pengaturan untuk mulai mengobrol.</span>
+                <button type="button" onClick={() => setSettingsOpen(true)}>Buka</button>
+              </div>
+            )}
+            {speechError && <p className="speech-error" role="status">{speechError}</p>}
+
+            <form className="message-composer" onSubmit={submitMessage}>
+              <label className="sr-only" htmlFor="message-input">Tulis pesan untuk guru Mandarin</label>
+              <textarea
+                id="message-input"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                placeholder="Ketik pesan atau kalimat Mandarin…"
+                rows={1}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    void sendMessage(draft);
+                  }
+                }}
+                disabled={loading}
+              />
+              <button
+                className="send-button"
+                type="submit"
+                aria-label="Kirim pesan"
+                disabled={loading || !draft.trim()}
+              >
+                {loading ? <LoaderCircle className="spin-icon" size={19} /> : <Send size={18} />}
+              </button>
+            </form>
+            <p className="composer-hint">Tekan Enter untuk mengirim <span>·</span> Shift + Enter untuk baris baru</p>
+          </section>
+
+          <aside className="learning-aside" aria-label="Materi latihan">
+            <section className="phrase-card">
+              <div className="aside-card-heading">
+                <span className="aside-icon"><Sparkles size={16} aria-hidden="true" /></span>
+                <span>FRASA HARI INI</span>
+              </div>
+              <div className="phrase-hanzi">你好</div>
+              <div className="phrase-pinyin">nǐ hǎo</div>
+              <div className="phrase-meaning">Halo / apa kabar</div>
+              <div className="phrase-tip">Sapaan paling umum untuk memulai percakapan. Coba ucapkan dengan suara!</div>
+              <button className="phrase-audio" type="button" onClick={() => speakMandarin("你好") }>
+                <Volume2 size={16} aria-hidden="true" /> Dengarkan
+              </button>
+            </section>
+
+            <section className="practice-card">
+              <div className="aside-card-heading">
+                <span className="aside-icon soft-icon"><BookOpen size={16} aria-hidden="true" /></span>
+                <span>COBA LATIHAN</span>
+              </div>
+              <p className="practice-intro">Pilih topik untuk mulai mengobrol:</p>
+              <div className="topic-list">
+                {quickPrompts.map((prompt, index) => (
+                  <button
+                    className="topic-button"
+                    key={prompt}
+                    type="button"
+                    onClick={() => void sendMessage(prompt)}
+                    disabled={loading}
+                  >
+                    <span className="topic-number">0{index + 1}</span>
+                    <span>{index === 0 ? "Perkenalan diri" : index === 1 ? "Latihan kalimat" : "Makanan & minuman"}</span>
+                    <span className="topic-arrow" aria-hidden="true">↗</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <div className="privacy-note">
+              <span className={`privacy-dot ${hydrated && apiKey ? "connected" : ""}`} />
+              <span>{!hydrated ? "Memeriksa pengaturan…" : apiKey ? "Gemini siap digunakan" : "Hubungkan Gemini untuk mulai"}</span>
+              {hydrated && apiKey && <Check size={15} aria-hidden="true" />}
+            </div>
+          </aside>
+        </div>
+        <footer className="page-footer">Dibuat untuk belajar dengan tenang <span>·</span> 你好！</footer>
+      </main>
+
+      <Dialog
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (open) setKeyDraft(apiKey);
+        }}
+      >
+        <DialogContent className="settings-dialog">
+          <DialogHeader>
+            <div className="settings-title-row">
+              <span className="settings-icon"><Settings2 size={19} aria-hidden="true" /></span>
+              <div>
+                <DialogTitle>Pengaturan belajar</DialogTitle>
+                <DialogDescription>Sesuaikan pengalaman latihanmu.</DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          <form className="settings-form" onSubmit={saveSettings}>
+            <label className="settings-field" htmlFor="gemini-api-key">
+              <span className="field-label">Google Gemini API key</span>
+              <span className="field-help">Masukkan kunci Gemini milikmu agar guru bisa membalas.</span>
+              <input
+                id="gemini-api-key"
+                type="password"
+                value={keyDraft}
+                onChange={(event) => setKeyDraft(event.target.value)}
+                placeholder="Tempel API key di sini"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <span className="privacy-disclaimer">
+                Kunci disimpan hanya di browser ini dan dikirim ke Google Gemini saat kamu mengirim pesan. Jangan gunakan di perangkat bersama.
+              </span>
+            </label>
+
+            <label className="settings-field" htmlFor="settings-level">
+              <span className="field-label">Level belajar</span>
+              <span className="field-help">Guru akan menyesuaikan kosakata dan kecepatan penjelasan.</span>
+              <select
+                id="settings-level"
+                value={level}
+                onChange={(event) => setLevel(event.target.value as LearningLevel)}
+              >
+                <option value="pemula">Pemula — mulai dari dasar</option>
+                <option value="menengah">Menengah — lanjut berlatih</option>
+              </select>
+            </label>
+
+            <div className="settings-actions">
+              {apiKey && (
+                <button className="clear-key-button" type="button" onClick={clearApiKey}>
+                  <X size={15} aria-hidden="true" /> Hapus key
+                </button>
+              )}
+              <button className="save-settings-button" type="submit">
+                Simpan pengaturan
+              </button>
+            </div>
+            {keyReminder && !apiKey && (
+              <p className="settings-reminder" role="status">Tambahkan API key Gemini untuk mulai berlatih dengan guru.</p>
+            )}
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
