@@ -317,50 +317,99 @@ function MandarinTutor() {
     }));
 
     try {
-      const models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-2.0-flash"];
-      let response: Response | null = null;
-      let lastErrorDetail = "";
+      let responseText = "";
 
-      for (const model of models) {
-        response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
-          {
+      if (apiKey.startsWith("gsk_")) {
+        const groqModels = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+        let groqRes: Response | null = null;
+        let groqError = "";
+
+        const groqMessages = [
+          { role: "system", content: buildTutorSystemInstruction(level, inputLanguage) },
+          ...messages.slice(-10).map((message) => ({
+            role: message.role === "teacher" ? "assistant" : "user",
+            content:
+              message.role === "teacher"
+                ? `Hanzi: ${message.hanzi ?? ""}\nPinyin: ${message.pinyin ?? ""}\nArti: ${message.meaning ?? ""}\nPenjelasan: ${message.coaching ?? message.text}`
+                : message.text,
+          })),
+          { role: "user", content: trimmed },
+        ];
+
+        for (const model of groqModels) {
+          groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
             },
             body: JSON.stringify({
-              system_instruction: {
-                parts: [
-                  {
-                    text: buildTutorSystemInstruction(level, inputLanguage),
-                  },
-                ],
-              },
-              contents,
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.7,
-              },
+              model,
+              messages: groqMessages,
+              temperature: 0.7,
+              response_format: { type: "json_object" },
             }),
-          },
-        );
+          });
 
-        if (response.ok) break;
-        const errBody = await response.json().catch(() => null) as { error?: { message?: string } } | null;
-        lastErrorDetail = errBody?.error?.message ?? `HTTP ${response.status}`;
-        if (response.status !== 404) break;
+          if (groqRes.ok) break;
+          const errBody = (await groqRes.json().catch(() => null)) as { error?: { message?: string } } | null;
+          groqError = errBody?.error?.message ?? `HTTP ${groqRes.status}`;
+          if (groqRes.status !== 404 && groqRes.status !== 429) break;
+        }
+
+        if (!groqRes || !groqRes.ok) {
+          throw new Error(`Groq gagal terhubung (${groqError})`);
+        }
+        const groqPayload = (await groqRes.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        responseText = groqPayload.choices?.[0]?.message?.content ?? "";
+      } else {
+        const models = ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview"];
+        let response: Response | null = null;
+        let lastErrorDetail = "";
+
+        for (const model of models) {
+          response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                system_instruction: {
+                  parts: [
+                    {
+                      text: buildTutorSystemInstruction(level, inputLanguage),
+                    },
+                  ],
+                },
+                contents,
+                generationConfig: {
+                  responseMimeType: "application/json",
+                  temperature: 0.7,
+                },
+              }),
+            },
+          );
+
+          if (response.ok) break;
+          const errBody = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+          lastErrorDetail = errBody?.error?.message ?? `HTTP ${response.status}`;
+          if (response.status !== 404 && response.status !== 429) break;
+        }
+
+        if (!response || !response.ok) {
+          throw new Error(`${getProviderError(response?.status ?? 500)} (${lastErrorDetail})`);
+        }
+        const payload = (await response.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        responseText =
+          payload.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("\n") ?? "";
       }
 
-      if (!response || !response.ok) {
-        throw new Error(`${getProviderError(response?.status ?? 500)} (${lastErrorDetail})`);
-      }
-      const payload = (await response.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const responseText = payload.candidates?.[0]?.content?.parts
-        ?.map((part) => part.text ?? "")
-        .join("\n");
       if (!responseText) throw new Error("Aku belum menerima balasan. Coba kirim pesan sekali lagi.");
 
       const reply = parseTutorReply(responseText);
