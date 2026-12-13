@@ -286,32 +286,44 @@ function MandarinTutor() {
     }));
 
     try {
-      const response = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            system_instruction: {
-              parts: [
-                {
-                  text: buildTutorSystemInstruction(level, inputLanguage),
-                },
-              ],
-            },
-            contents,
-            generationConfig: {
-              responseMimeType: "application/json",
-              temperature: 0.7,
-            },
-          }),
-        },
-      );
+      const models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-2.0-flash"];
+      let response: Response | null = null;
+      let lastErrorDetail = "";
 
-      if (!response.ok) throw new Error(getProviderError(response.status));
+      for (const model of models) {
+        response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              system_instruction: {
+                parts: [
+                  {
+                    text: buildTutorSystemInstruction(level, inputLanguage),
+                  },
+                ],
+              },
+              contents,
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.7,
+              },
+            }),
+          },
+        );
+
+        if (response.ok) break;
+        const errBody = await response.json().catch(() => null) as { error?: { message?: string } } | null;
+        lastErrorDetail = errBody?.error?.message ?? `HTTP ${response.status}`;
+        if (response.status !== 404) break;
+      }
+
+      if (!response || !response.ok) {
+        throw new Error(`${getProviderError(response?.status ?? 500)} (${lastErrorDetail})`);
+      }
       const payload = (await response.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
@@ -698,3 +710,4 @@ function MandarinTutor() {
     </div>
   );
 }
+
