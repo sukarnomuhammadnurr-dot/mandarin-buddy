@@ -159,6 +159,8 @@ function MandarinTutor() {
   const [keyReminder, setKeyReminder] = useState(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
     try {
@@ -187,6 +189,9 @@ function MandarinTutor() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop();
+      if (mediaRecorderRef.current?.state === "recording") {
+        mediaRecorderRef.current.stop();
+      }
       window.speechSynthesis?.cancel();
     };
   }, []);
@@ -461,8 +466,12 @@ function MandarinTutor() {
   const sendMessageRef = useRef(sendMessage);
   sendMessageRef.current = sendMessage;
 
-  function toggleMicrophone() {
+  async function toggleMicrophone() {
     if (micState === "listening") {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.stop();
+        return;
+      }
       try {
         recognitionRef.current?.stop();
       } catch {
@@ -471,6 +480,77 @@ function MandarinTutor() {
       setMicState("idle");
       setRobotMood("idle");
       return;
+    }
+
+    // Jika memakai Groq API key (gsk_...), rekam audio langsung via MediaRecorder + Groq Whisper
+    // Cara ini jauh lebih stabil di HP Android & iPhone daripada SpeechRecognition browser
+    if (apiKey.startsWith("gsk_") && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined") {
+      window.speechSynthesis?.cancel();
+      setSpeechError("");
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : MediaRecorder.isTypeSupported("audio/mp4")
+            ? "audio/mp4"
+            : "";
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        audioChunksRef.current = [];
+
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) audioChunksRef.current.push(event.data);
+        };
+
+        recorder.onstop = async () => {
+          stream.getTracks().forEach((track) => track.stop());
+          mediaRecorderRef.current = null;
+          setMicState("idle");
+          setRobotMood("idle");
+
+          const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+          if (audioBlob.size < 500) {
+            setSpeechError("Suara terlalu singkat. Tekan mic, bicara, lalu tekan lagi untuk mengirim.");
+            return;
+          }
+
+          try {
+            setLoading(true);
+            const ext = (recorder.mimeType || "").includes("mp4") ? "m4a" : "webm";
+            const formData = new FormData();
+            formData.append("file", audioBlob, `voice.${ext}`);
+            formData.append("model", "whisper-large-v3-turbo");
+            formData.append("language", inputLanguage === "zh-CN" ? "zh" : "id");
+
+            const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+              method: "POST",
+              headers: { Authorization: `Bearer ${apiKey}` },
+              body: formData,
+            });
+            if (!res.ok) throw new Error(`Whisper HTTP ${res.status}`);
+            const data = (await res.json()) as { text?: string };
+            const transcript = (data.text ?? "").trim();
+            setLoading(false);
+            if (transcript) {
+              setDraft(transcript);
+              void sendMessageRef.current(transcript);
+            } else {
+              setSpeechError("Suara belum terdengar jelas. Coba bicara lebih dekat ke mic.");
+            }
+          } catch {
+            setLoading(false);
+            setSpeechError("Gagal memproses suara. Periksa koneksi internet lalu coba lagi.");
+          }
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setMicState("listening");
+        setRobotMood("listening");
+        return;
+      } catch {
+        setSpeechError("Izin mikrofon ditolak di HP. Izinkan mikrofon di pengaturan browser atau pakai mic keyboard HP.");
+        return;
+      }
     }
 
     const speechWindow = window as SpeechRecognitionWindow;
