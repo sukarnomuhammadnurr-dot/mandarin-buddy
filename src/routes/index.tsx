@@ -458,9 +458,16 @@ function MandarinTutor() {
     void sendMessage(draft);
   }
 
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
+
   function toggleMicrophone() {
     if (micState === "listening") {
-      recognitionRef.current?.stop();
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore stop error
+      }
       setMicState("idle");
       setRobotMood("idle");
       return;
@@ -473,50 +480,87 @@ function MandarinTutor() {
       return;
     }
 
+    if (recognitionRef.current) {
+      try {
+        (recognitionRef.current as SpeechRecognitionLike & { abort?: () => void }).abort?.();
+      } catch {
+        // ignore abort error
+      }
+      recognitionRef.current = null;
+    }
+
+    const wasSpeaking = Boolean(window.speechSynthesis?.speaking || window.speechSynthesis?.pending);
     window.speechSynthesis?.cancel();
     setSpeechError("");
-    let finalTranscript = "";
-    const recognition = new Recognition();
-    recognition.lang = inputLanguage;
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-    recognition.onresult = (event) => {
-      const spokenText = Array.from(event.results)
-        .map((result) => result[0]?.transcript ?? "")
-        .join(" ")
-        .trim();
-      finalTranscript = spokenText;
-      setDraft(spokenText);
-    };
-    recognition.onerror = (event) => {
-      setMicState("idle");
-      setRobotMood("idle");
-      const code = (event as Event & { error?: string }).error ?? "unknown";
-      if (code === "not-allowed" || code === "service-not-allowed") {
-        setSpeechError("Akses suara diblokir sistem HP. Buka langsung di Chrome/Safari (bukan browser dalam aplikasi), atau pakai ikon mic di keyboard HP.");
-      } else if (code === "no-speech") {
-        setSpeechError("Suara belum terdengar. Dekatkan mic lalu coba bicara lagi.");
-      } else {
-        setSpeechError(`Mikrofon HP gagal (${code}). Pastikan aplikasi Google aktif atau gunakan ikon mic di keyboard HP.`);
-      }
-    };
-    recognition.onend = () => {
-      setMicState("idle");
-      setRobotMood("idle");
-      if (finalTranscript) {
-        void sendMessage(finalTranscript);
-      }
-    };
-    recognitionRef.current = recognition;
 
-    try {
-      recognition.start();
-      setMicState("listening");
-      setRobotMood("listening");
-    } catch {
-      setMicState("idle");
-      setRobotMood("idle");
-      setSpeechError("Mikrofon belum bisa dimulai. Coba tekan tombolnya lagi.");
+    let finalTranscript = "";
+    let hasSent = false;
+
+    const startListening = () => {
+      const recognition = new Recognition() as SpeechRecognitionLike & { continuous?: boolean };
+      recognition.lang = inputLanguage;
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        const spokenText = Array.from(event.results)
+          .map((result) => result[0]?.transcript ?? "")
+          .join(" ")
+          .trim();
+        if (spokenText) {
+          finalTranscript = spokenText;
+          setDraft(spokenText);
+          if (!hasSent) {
+            hasSent = true;
+            void sendMessageRef.current(spokenText);
+          }
+        }
+      };
+
+      recognition.onerror = (event) => {
+        recognitionRef.current = null;
+        setMicState("idle");
+        setRobotMood("idle");
+        const code = (event as Event & { error?: string }).error ?? "unknown";
+        if (code === "aborted") return;
+        if (code === "not-allowed" || code === "service-not-allowed") {
+          setSpeechError("Akses suara diblokir sistem HP. Buka langsung di Chrome/Safari (bukan browser dalam aplikasi), atau pakai ikon mic di keyboard HP.");
+        } else if (code === "no-speech") {
+          setSpeechError("Suara belum terdengar. Dekatkan mic lalu coba bicara lagi.");
+        } else {
+          setSpeechError(`Mikrofon HP gagal (${code}). Pastikan aplikasi Google aktif atau gunakan ikon mic di keyboard HP.`);
+        }
+      };
+
+      recognition.onend = () => {
+        recognitionRef.current = null;
+        setMicState("idle");
+        setRobotMood("idle");
+        if (finalTranscript && !hasSent) {
+          hasSent = true;
+          void sendMessageRef.current(finalTranscript);
+        }
+      };
+
+      recognitionRef.current = recognition;
+
+      try {
+        recognition.start();
+        setMicState("listening");
+        setRobotMood("listening");
+      } catch {
+        recognitionRef.current = null;
+        setMicState("idle");
+        setRobotMood("idle");
+        setSpeechError("Mikrofon belum bisa dimulai. Coba tekan tombolnya lagi.");
+      }
+    };
+
+    if (wasSpeaking) {
+      window.setTimeout(startListening, 180);
+    } else {
+      startListening();
     }
   }
 
