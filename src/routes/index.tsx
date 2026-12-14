@@ -742,7 +742,7 @@ function MandarinTutor() {
 
             <div className="privacy-note">
               <span className={`privacy-dot ${hydrated && apiKey ? "connected" : ""}`} />
-              <span>{!hydrated ? "Memeriksa pengaturan…" : apiKey ? "Gemini siap digunakan" : "Hubungkan Gemini untuk mulai"}</span>
+              <span>{!hydrated ? "Memeriksa pengaturan…" : apiKey ? (apiKey.startsWith("gsk_") ? "Groq siap digunakan" : "Gemini siap digunakan") : "Hubungkan API key untuk mulai"}</span>
               {hydrated && apiKey && <Check size={15} aria-hidden="true" />}
             </div>
           </aside>
